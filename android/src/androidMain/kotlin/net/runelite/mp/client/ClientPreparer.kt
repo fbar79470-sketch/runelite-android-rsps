@@ -57,22 +57,29 @@ internal object ClientPreparer
     private const val TRANSFORM_VERSION = "t4-${RuntimeDexConfiguration.CACHE_VERSION}"
     private const val REPO = "https://repo.runelite.net/net/runelite/injected-client"
 
-    /** Prepares (or reuses) the client for [version] and makes it loadable. Blocking. */
-    fun prepare(context: Context, version: String, progress: (String) -> Unit)
+    /**
+     * Prepares (or reuses) the client for [version] and makes it loadable. Blocking.
+     *
+     * With [modulusHex] the client's login RSA modulus is replaced by that of a private server
+     * (see [CustomServer]); the result is cached under its own name, so the stock client and
+     * a patched one never get mixed up.
+     */
+    fun prepare(context: Context, version: String, modulusHex: String? = null, progress: (String) -> Unit)
     {
         val dir = File(context.filesDir, "game-client").apply { mkdirs() }
         val raw = File(dir, "injected-client-$version.jar")
         val rawSha = File(dir, raw.name + ".sha256")
+        val variant = modulusHex?.let { "-srv" + sha256Hex(it).take(10) } ?: ""
 
         val cachedSha = rawSha.takeIf { it.isFile }?.readText()?.trim()
-        val cached = cachedSha?.let { dexFor(dir, version, it) }?.takeIf { it.isFile }
+        val cached = cachedSha?.let { dexFor(dir, version, it, variant) }?.takeIf { it.isFile }
         val dex = if (cached != null) cached else {
             ClientPrepStatus.active = true
             try
             {
                 ClientPrepStatus.set("Preparing RuneScape", "Checking game client $version", 0f)
                 val sha = fetchRaw(version, raw, rawSha, progress)
-                build(context, dir, version, sha, raw, progress)
+                build(context, dir, version, sha, raw, modulusHex, variant, progress)
             }
             finally
             {
@@ -83,8 +90,11 @@ internal object ClientPreparer
         progress("Game client $version ready")
     }
 
-    private fun dexFor(dir: File, version: String, sha: String) =
-        File(dir, "client-$version-${sha.take(12)}-$TRANSFORM_VERSION.jar")
+    private fun dexFor(dir: File, version: String, sha: String, variant: String) =
+        File(dir, "client-$version-${sha.take(12)}-$TRANSFORM_VERSION$variant.jar")
+
+    private fun sha256Hex(text: String): String =
+        MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
 
     private fun fetchRaw(version: String, raw: File, rawSha: File, progress: (String) -> Unit): String
     {
@@ -118,7 +128,10 @@ internal object ClientPreparer
         return expected
     }
 
-    private fun build(context: Context, dir: File, version: String, sha: String, raw: File, progress: (String) -> Unit): File
+    private fun build(
+        context: Context, dir: File, version: String, sha: String, raw: File,
+        modulusHex: String?, variant: String, progress: (String) -> Unit,
+    ): File
     {
         progress("Preparing game client for Android…")
         val started = System.nanoTime()
@@ -126,13 +139,22 @@ internal object ClientPreparer
         val work = File(dir, "work").apply { deleteRecursively(); mkdirs() }
         try
         {
+            // Private-server mode: swap the login RSA modulus first, on the untouched jar.
+            val source = if (modulusHex == null) raw else {
+                ClientPrepStatus.set("Preparing RuneScape", "Patching the server's login key", 0.34f, "Custom server")
+                // Copied out first: inside apply { } the task's own modulusHex would shadow it.
+                val serverKey: String = modulusHex
+                File(work, "0-rsa.jar").also { patched ->
+                    PatchRsaModulusTask().apply { inputJar = raw; outputJar = patched; this.modulusHex = serverKey }.run()
+                }
+            }
             // Same chain, same order as the old Gradle tasks.
             fun step(n: Int, what: String) =
                 ClientPrepStatus.set("Preparing RuneScape", what, 0.35f + 0.02f * n, "Step ${n + 1} of 7")
             step(0, "Redirecting launcher credentials")
             val prop = File(work, "1-prop.jar")
             RewriteLauncherEnvTask().apply {
-                inputJar = raw; outputJar = prop
+                inputJar = source; outputJar = prop
                 classEntry = "client.class"
                 launcherKeys = listOf("JX_ACCESS_TOKEN", "JX_REFRESH_TOKEN", "JX_SESSION_ID", "JX_CHARACTER_ID", "JX_DISPLAY_NAME")
             }.run()
@@ -199,7 +221,7 @@ internal object ClientPreparer
             if (errors.isNotEmpty()) throw IOException("D8: ${errors.first()}")
             ClientPrepStatus.set("Preparing RuneScape", "Saving the converted client", 0.95f, "Step 7 of 7")
 
-            val out = dexFor(dir, version, sha)
+            val out = dexFor(dir, version, sha, variant)
             val partial = File(out.path + ".part")
             ZipOutputStream(partial.outputStream().buffered()).use { zos ->
                 dexOut.listFiles().orEmpty()

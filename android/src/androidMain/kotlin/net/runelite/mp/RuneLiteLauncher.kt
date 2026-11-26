@@ -96,28 +96,48 @@ class RuneLiteLauncher(private val context: android.content.Context? = null) {
                 // The manifest is verified against the bundled upstream externalplugins.crt,
                 // exactly as on desktop — no runelite.pluginhub.cert override any more.
 
-                try {
-                    beforeSeed?.invoke()
-                } catch (t: Throwable) {
-                    logLine("account resolution failed: ${t.message}; starting without an account")
+                // Private-server mode: custom-server.properties names a jav_config and the
+                // server's RSA modulus. A file that is there but invalid throws here, so a typo
+                // can never quietly fall back to Jagex's servers.
+                val server = context?.let { net.runelite.mp.client.CustomServer.load(it) }
+
+                if (server != null) {
+                    logLine("custom server: ${server.javConfigUrl} (from ${net.runelite.mp.client.CustomServer.FILE_NAME})")
+                    // Jagex session tokens would be sent in the login block to whatever server
+                    // this is, and the net self-test would contact Jagex: skip both.
+                    logLine("custom server: no Jagex account is used and no Jagex servers are contacted")
                     credentials = null
                     accountFile = null
+                } else {
+                    try {
+                        beforeSeed?.invoke()
+                    } catch (t: Throwable) {
+                        logLine("account resolution failed: ${t.message}; starting without an account")
+                        credentials = null
+                        accountFile = null
+                    }
+                    seedLauncherCredentials()
+                    runNetSelfTest()
                 }
-                seedLauncherCredentials()
-                runNetSelfTest()
 
                 // The game client isn't in the APK: fetch the injected client matching the
                 // bundled runelite-client, desugar + dex it (first launch per version only),
                 // and put it on our class loader for the unmodified ClientLoader to find.
                 if (context != null) {
                     val version = net.runelite.client.RuneLiteProperties.getVersion()
-                    net.runelite.mp.client.ClientPreparer.prepare(context, version) { logLine(it) }
+                    net.runelite.mp.client.ClientPreparer.prepare(context, version, server?.modulusHex) { logLine(it) }
                 }
+
+                // RuneLite's own --jav_config option; with a custom config that can't be
+                // fetched, ClientLoader fails instead of falling back to Jagex's.
+                val runArgs: Array<String> =
+                    if (server != null) arrayOf<String>(*args, "--jav_config", server.javConfigUrl)
+                    else arrayOf<String>(*args)
 
                 val cls = Class.forName("net.runelite.client.RuneLite")
                 val main = cls.getDeclaredMethod("main", Array<String>::class.java)
-                logLine("invoking ${cls.name}.main(${args.size} args)")
-                main.invoke(null, args)
+                logLine("invoking ${cls.name}.main(${runArgs.size} args)")
+                main.invoke(null, runArgs)
                 logLine("main returned cleanly")
 
                 val safeMode = args.contains("--safe-mode")
