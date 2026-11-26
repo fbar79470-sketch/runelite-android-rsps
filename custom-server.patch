@@ -1,0 +1,392 @@
+diff --git a/android/src/androidMain/kotlin/net/runelite/mp/RuneLiteLauncher.kt b/android/src/androidMain/kotlin/net/runelite/mp/RuneLiteLauncher.kt
+index 062b161..bbf0520 100644
+--- a/android/src/androidMain/kotlin/net/runelite/mp/RuneLiteLauncher.kt
++++ b/android/src/androidMain/kotlin/net/runelite/mp/RuneLiteLauncher.kt
+@@ -96,28 +96,48 @@ class RuneLiteLauncher(private val context: android.content.Context? = null) {
+                 // The manifest is verified against the bundled upstream externalplugins.crt,
+                 // exactly as on desktop — no runelite.pluginhub.cert override any more.
+ 
+-                try {
+-                    beforeSeed?.invoke()
+-                } catch (t: Throwable) {
+-                    logLine("account resolution failed: ${t.message}; starting without an account")
++                // Private-server mode: custom-server.properties names a jav_config and the
++                // server's RSA modulus. A file that is there but invalid throws here, so a typo
++                // can never quietly fall back to Jagex's servers.
++                val server = context?.let { net.runelite.mp.client.CustomServer.load(it) }
++
++                if (server != null) {
++                    logLine("custom server: ${server.javConfigUrl} (from ${net.runelite.mp.client.CustomServer.FILE_NAME})")
++                    // Jagex session tokens would be sent in the login block to whatever server
++                    // this is, and the net self-test would contact Jagex: skip both.
++                    logLine("custom server: no Jagex account is used and no Jagex servers are contacted")
+                     credentials = null
+                     accountFile = null
++                } else {
++                    try {
++                        beforeSeed?.invoke()
++                    } catch (t: Throwable) {
++                        logLine("account resolution failed: ${t.message}; starting without an account")
++                        credentials = null
++                        accountFile = null
++                    }
++                    seedLauncherCredentials()
++                    runNetSelfTest()
+                 }
+-                seedLauncherCredentials()
+-                runNetSelfTest()
+ 
+                 // The game client isn't in the APK: fetch the injected client matching the
+                 // bundled runelite-client, desugar + dex it (first launch per version only),
+                 // and put it on our class loader for the unmodified ClientLoader to find.
+                 if (context != null) {
+                     val version = net.runelite.client.RuneLiteProperties.getVersion()
+-                    net.runelite.mp.client.ClientPreparer.prepare(context, version) { logLine(it) }
++                    net.runelite.mp.client.ClientPreparer.prepare(context, version, server?.modulusHex) { logLine(it) }
+                 }
+ 
++                // RuneLite's own --jav_config option; with a custom config that can't be
++                // fetched, ClientLoader fails instead of falling back to Jagex's.
++                val runArgs: Array<String> =
++                    if (server != null) arrayOf<String>(*args, "--jav_config", server.javConfigUrl)
++                    else arrayOf<String>(*args)
++
+                 val cls = Class.forName("net.runelite.client.RuneLite")
+                 val main = cls.getDeclaredMethod("main", Array<String>::class.java)
+-                logLine("invoking ${cls.name}.main(${args.size} args)")
+-                main.invoke(null, args)
++                logLine("invoking ${cls.name}.main(${runArgs.size} args)")
++                main.invoke(null, runArgs)
+                 logLine("main returned cleanly")
+ 
+                 val safeMode = args.contains("--safe-mode")
+diff --git a/android/src/androidMain/kotlin/net/runelite/mp/client/ClientPreparer.kt b/android/src/androidMain/kotlin/net/runelite/mp/client/ClientPreparer.kt
+index 2c456eb..72bcd6a 100644
+--- a/android/src/androidMain/kotlin/net/runelite/mp/client/ClientPreparer.kt
++++ b/android/src/androidMain/kotlin/net/runelite/mp/client/ClientPreparer.kt
+@@ -57,22 +57,29 @@ internal object ClientPreparer
+     private const val TRANSFORM_VERSION = "t4-${RuntimeDexConfiguration.CACHE_VERSION}"
+     private const val REPO = "https://repo.runelite.net/net/runelite/injected-client"
+ 
+-    /** Prepares (or reuses) the client for [version] and makes it loadable. Blocking. */
+-    fun prepare(context: Context, version: String, progress: (String) -> Unit)
++    /**
++     * Prepares (or reuses) the client for [version] and makes it loadable. Blocking.
++     *
++     * With [modulusHex] the client's login RSA modulus is replaced by that of a private server
++     * (see [CustomServer]); the result is cached under its own name, so the stock client and
++     * a patched one never get mixed up.
++     */
++    fun prepare(context: Context, version: String, modulusHex: String? = null, progress: (String) -> Unit)
+     {
+         val dir = File(context.filesDir, "game-client").apply { mkdirs() }
+         val raw = File(dir, "injected-client-$version.jar")
+         val rawSha = File(dir, raw.name + ".sha256")
++        val variant = modulusHex?.let { "-srv" + sha256Hex(it).take(10) } ?: ""
+ 
+         val cachedSha = rawSha.takeIf { it.isFile }?.readText()?.trim()
+-        val cached = cachedSha?.let { dexFor(dir, version, it) }?.takeIf { it.isFile }
++        val cached = cachedSha?.let { dexFor(dir, version, it, variant) }?.takeIf { it.isFile }
+         val dex = if (cached != null) cached else {
+             ClientPrepStatus.active = true
+             try
+             {
+                 ClientPrepStatus.set("Preparing RuneScape", "Checking game client $version", 0f)
+                 val sha = fetchRaw(version, raw, rawSha, progress)
+-                build(context, dir, version, sha, raw, progress)
++                build(context, dir, version, sha, raw, modulusHex, variant, progress)
+             }
+             finally
+             {
+@@ -83,8 +90,11 @@ internal object ClientPreparer
+         progress("Game client $version ready")
+     }
+ 
+-    private fun dexFor(dir: File, version: String, sha: String) =
+-        File(dir, "client-$version-${sha.take(12)}-$TRANSFORM_VERSION.jar")
++    private fun dexFor(dir: File, version: String, sha: String, variant: String) =
++        File(dir, "client-$version-${sha.take(12)}-$TRANSFORM_VERSION$variant.jar")
++
++    private fun sha256Hex(text: String): String =
++        MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
+ 
+     private fun fetchRaw(version: String, raw: File, rawSha: File, progress: (String) -> Unit): String
+     {
+@@ -118,7 +128,10 @@ internal object ClientPreparer
+         return expected
+     }
+ 
+-    private fun build(context: Context, dir: File, version: String, sha: String, raw: File, progress: (String) -> Unit): File
++    private fun build(
++        context: Context, dir: File, version: String, sha: String, raw: File,
++        modulusHex: String?, variant: String, progress: (String) -> Unit,
++    ): File
+     {
+         progress("Preparing game client for Android…")
+         val started = System.nanoTime()
+@@ -126,13 +139,22 @@ internal object ClientPreparer
+         val work = File(dir, "work").apply { deleteRecursively(); mkdirs() }
+         try
+         {
++            // Private-server mode: swap the login RSA modulus first, on the untouched jar.
++            val source = if (modulusHex == null) raw else {
++                ClientPrepStatus.set("Preparing RuneScape", "Patching the server's login key", 0.34f, "Custom server")
++                // Copied out first: inside apply { } the task's own modulusHex would shadow it.
++                val serverKey: String = modulusHex
++                File(work, "0-rsa.jar").also { patched ->
++                    PatchRsaModulusTask().apply { inputJar = raw; outputJar = patched; this.modulusHex = serverKey }.run()
++                }
++            }
+             // Same chain, same order as the old Gradle tasks.
+             fun step(n: Int, what: String) =
+                 ClientPrepStatus.set("Preparing RuneScape", what, 0.35f + 0.02f * n, "Step ${n + 1} of 7")
+             step(0, "Redirecting launcher credentials")
+             val prop = File(work, "1-prop.jar")
+             RewriteLauncherEnvTask().apply {
+-                inputJar = raw; outputJar = prop
++                inputJar = source; outputJar = prop
+                 classEntry = "client.class"
+                 launcherKeys = listOf("JX_ACCESS_TOKEN", "JX_REFRESH_TOKEN", "JX_SESSION_ID", "JX_CHARACTER_ID", "JX_DISPLAY_NAME")
+             }.run()
+@@ -199,7 +221,7 @@ internal object ClientPreparer
+             if (errors.isNotEmpty()) throw IOException("D8: ${errors.first()}")
+             ClientPrepStatus.set("Preparing RuneScape", "Saving the converted client", 0.95f, "Step 7 of 7")
+ 
+-            val out = dexFor(dir, version, sha)
++            val out = dexFor(dir, version, sha, variant)
+             val partial = File(out.path + ".part")
+             ZipOutputStream(partial.outputStream().buffered()).use { zos ->
+                 dexOut.listFiles().orEmpty()
+diff --git a/android/src/androidMain/kotlin/net/runelite/mp/client/CustomServer.kt b/android/src/androidMain/kotlin/net/runelite/mp/client/CustomServer.kt
+new file mode 100644
+index 0000000..9a852a8
+--- /dev/null
++++ b/android/src/androidMain/kotlin/net/runelite/mp/client/CustomServer.kt
+@@ -0,0 +1,56 @@
++package net.runelite.mp.client
++
++import android.content.Context
++import java.io.File
++import java.math.BigInteger
++import java.util.Properties
++
++/**
++ * Points the app at a private server instead of Jagex's: a jav_config URL for RuneLite's
++ * `--jav_config` option, and the RSA public modulus the game client must encrypt its login
++ * with (patched into the prepared client by [PatchRsaModulusTask], as RSProx does for desktop).
++ *
++ * Read from `custom-server.properties` in the app's external files directory, so it can be
++ * pushed with adb and needs no UI:
++ *
++ *     adb push custom-server.properties /sdcard/Android/data/net.runelite.mp/files/
++ *
++ * Keys:
++ *     jav_config = http://192.168.1.20:43594/gateway/jav_config.ws
++ *     modulus    = <hex RSA modulus of the server, as the gateway / RSProx target prints it>
++ *
++ * With no file the app behaves exactly as before. A file that exists but is invalid is an
++ * error, never a silent fallback: falling back would sign the player in to the real game.
++ */
++internal data class CustomServer(val javConfigUrl: String, val modulusHex: String)
++{
++    companion object
++    {
++        const val FILE_NAME = "custom-server.properties"
++
++        /** Where the config is looked for, for log messages. */
++        fun file(context: Context): File = File(context.getExternalFilesDir(null) ?: context.filesDir, FILE_NAME)
++
++        /** Null when no config file exists; throws [IllegalArgumentException] when it is unusable. */
++        fun load(context: Context): CustomServer?
++        {
++            val f = file(context)
++            if (!f.isFile) return null
++            val props = Properties().apply { f.inputStream().use { load(it) } }
++
++            val url = props.getProperty("jav_config")?.trim().orEmpty()
++            require(url.startsWith("http://") || url.startsWith("https://")) {
++                "$FILE_NAME: 'jav_config' must be an http(s) URL, got '$url'"
++            }
++
++            val raw = props.getProperty("modulus")?.trim().orEmpty().removePrefix("0x").replace(" ", "")
++            val modulus = try { BigInteger(raw, 16) } catch (e: NumberFormatException) {
++                throw IllegalArgumentException("$FILE_NAME: 'modulus' must be a hex number")
++            }
++            require(modulus.bitLength() in 512..4096) {
++                "$FILE_NAME: 'modulus' is ${modulus.bitLength()} bits; expected an RSA modulus (512-4096 bits)"
++            }
++            return CustomServer(url, modulus.toString(16))
++        }
++    }
++}
+diff --git a/android/src/androidMain/kotlin/net/runelite/mp/client/PatchRsaModulus.kt b/android/src/androidMain/kotlin/net/runelite/mp/client/PatchRsaModulus.kt
+new file mode 100644
+index 0000000..95899f8
+--- /dev/null
++++ b/android/src/androidMain/kotlin/net/runelite/mp/client/PatchRsaModulus.kt
+@@ -0,0 +1,116 @@
++package net.runelite.mp.client
++
++import org.objectweb.asm.ClassReader
++import org.objectweb.asm.ClassVisitor
++import org.objectweb.asm.ClassWriter
++import org.objectweb.asm.FieldVisitor
++import org.objectweb.asm.MethodVisitor
++import org.objectweb.asm.Opcodes
++import java.io.File
++import java.math.BigInteger
++import java.util.jar.JarEntry
++import java.util.jar.JarFile
++import java.util.jar.JarOutputStream
++
++/**
++ * Swaps the game client's login RSA public modulus for a private server's, which is what
++ * RSProx does to the desktop client. The official modulus is a long numeric string constant
++ * in the client (hex, or decimal, depending on how it is written); every such constant is
++ * replaced with [modulusHex], rendered in the same radix. Nothing else in the jar changes.
++ *
++ * Like the other transforms this fails hard when it finds nothing: an unpatched client boots
++ * and then only fails at login, which is miserable to debug.
++ */
++internal class PatchRsaModulusTask
++{
++    lateinit var inputJar: File
++    lateinit var outputJar: File
++
++    /** The server's RSA modulus, hex. */
++    lateinit var modulusHex: String
++
++    private var replaced = 0
++    private val touched = sortedSetOf<String>()
++    private val skippedLengths = sortedSetOf<Int>()
++
++    fun run()
++    {
++        val modulus = BigInteger(modulusHex, 16)
++        val asHex = modulus.toString(16)
++        val asDec = modulus.toString(10)
++        outputJar.parentFile.mkdirs()
++
++        JarFile(inputJar).use { input ->
++            JarOutputStream(outputJar.outputStream().buffered()).use { output ->
++                for (entry in input.entries())
++                {
++                    if (entry.isDirectory) continue
++                    val bytes = input.getInputStream(entry).use { it.readBytes() }
++                    output.putNextEntry(JarEntry(entry.name))
++                    output.write(if (entry.name.endsWith(".class")) rewrite(entry.name, bytes, asHex, asDec) else bytes)
++                    output.closeEntry()
++                }
++            }
++        }
++
++        require(replaced > 0) {
++            "patchRsaModulus: no RSA modulus constant found in ${inputJar.name}. " +
++                "The client may keep it in another form this revision; look for a " +
++                "BigInteger(String, 16) constant in the login code. " +
++                "Long string constants seen but not recognised, by length: ${skippedLengths.toList()}"
++        }
++        android.util.Log.i("ClientPreparer", "patchRsaModulus: replaced $replaced constant(s) in ${touched.toList()}")
++    }
++
++    private fun rewrite(className: String, bytes: ByteArray, asHex: String, asDec: String): ByteArray
++    {
++        val cr = ClassReader(bytes)
++        // Copies the reader's constant pool and leaves code untouched: swapping one string
++        // for another changes neither stack depth nor frames.
++        val cw = ClassWriter(cr, 0)
++
++        fun swap(value: Any?): Any?
++        {
++            val s = value as? String ?: return value
++            val replacement = when
++            {
++                // Digits only and long: a decimal modulus (a hex one of this length with no
++                // a-f digit is vanishingly unlikely).
++                s.length in 150..700 && s.all { it in '0'..'9' } -> asDec
++                s.length in 128..1024 && s.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' } -> asHex
++                else -> null
++            }
++            if (replacement == null)
++            {
++                if (s.length >= 128) skippedLengths.add(s.length)
++                return value
++            }
++            replaced++
++            touched.add(className)
++            return replacement
++        }
++
++        cr.accept(object : ClassVisitor(Opcodes.ASM9, cw)
++        {
++            // `static final String` constants live in a ConstantValue attribute, not in code.
++            override fun visitField(access: Int, name: String?, descriptor: String?, signature: String?, value: Any?): FieldVisitor? =
++                super.visitField(access, name, descriptor, signature, swap(value))
++
++            override fun visitMethod(
++                access: Int,
++                name: String?,
++                descriptor: String?,
++                signature: String?,
++                exceptions: Array<out String>?,
++            ): MethodVisitor?
++            {
++                val delegate = super.visitMethod(access, name, descriptor, signature, exceptions)
++                return object : MethodVisitor(Opcodes.ASM9, delegate)
++                {
++                    override fun visitLdcInsn(value: Any?) = super.visitLdcInsn(swap(value))
++                }
++            }
++        }, 0)
++        return cw.toByteArray()
++    }
++}
+diff --git a/docs/custom-server.md b/docs/custom-server.md
+new file mode 100644
+index 0000000..5466ae8
+--- /dev/null
++++ b/docs/custom-server.md
+@@ -0,0 +1,43 @@
++# Private servers (TSPS gateway, RSProx targets)
++
++The app can run against a private server instead of Jagex's. Create `custom-server.properties`:
++
++```properties
++jav_config = http://192.168.1.20:43594/gateway/jav_config.ws
++modulus    = <hex RSA modulus of the server>
++```
++
++and put it in the app's external files folder (the app creates it on first launch):
++
++```sh
++adb push custom-server.properties /sdcard/Android/data/net.runelite.mp/files/
++```
++
++Remove the file to go back to the normal game. Changing `modulus` rebuilds the client once (about 20 s).
++
++## What the app does in this mode
++
++- passes `--jav_config <url>` to RuneLite, so the client loads the server's config and world;
++- patches the client's login RSA modulus to yours while it prepares the client (the same patch
++  RSProx applies to the desktop client), cached separately from the stock client;
++- does **not** use a Jagex account: no session renewal, no `JX_*` tokens in the login block, and
++  no connection to Jagex's servers for the startup net check;
++- fails with an error when the file is invalid or the jav_config can't be fetched. It never falls
++  back to the real game.
++
++## Values for a TSPS gateway
++
++Run `yarn start` and `yarn gateway` on the host. `yarn gateway` prints the jav_config URL and the
++modulus; they are the same values an RSProx target uses (`jav_config_url`, `modulus`). For a phone
++on the network, set `PUBLIC_HOST` to the host's LAN address and `GATEWAY_BIND_HOST=0.0.0.0` in the
++TSPS `.env`, and make `WEBSOCKET_PORT` and `GATEWAY_PORT` reachable. The app allows cleartext HTTP.
++
++The gateway only accepts the desktop client type. This app runs RuneLite's desktop game client, so it should be accepted; this hasn't been confirmed on a device.
++
++## Notes
++
++- The modulus patch looks for the official modulus as a long hex or decimal string constant in the
++  client. If a revision stores it differently, preparing the client fails with the lengths of the
++  long constants it saw, instead of starting a client that can't log in.
++- To go through RSProx instead of straight to the gateway, the app needs the address RSProx's
++  patched client connects to and the public key that client uses. That path hasn't been tested.
