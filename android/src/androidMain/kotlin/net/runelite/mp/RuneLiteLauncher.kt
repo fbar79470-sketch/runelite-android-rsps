@@ -125,7 +125,8 @@ class RuneLiteLauncher(private val context: android.content.Context? = null) {
                 // and put it on our class loader for the unmodified ClientLoader to find.
                 if (context != null) {
                     val version = net.runelite.client.RuneLiteProperties.getVersion()
-                    net.runelite.mp.client.ClientPreparer.prepare(context, version, server?.modulusHex) { logLine(it) }
+                    val serverHost = server?.let { java.net.URI(it.javConfigUrl).host?.lowercase() }
+                    net.runelite.mp.client.ClientPreparer.prepare(context, version, server?.modulusHex, serverHost) { logLine(it) }
                 }
 
                 // RuneLite's own --jav_config option; with a custom config that can't be

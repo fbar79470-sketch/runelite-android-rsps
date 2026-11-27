@@ -29,6 +29,11 @@ internal class PatchRsaModulusTask
     /** The server's RSA modulus, hex. */
     lateinit var modulusHex: String
 
+    /** The private server's host. It takes the place of "127.0.0.1" in the client's allowed-host check. */
+    lateinit var serverHost: String
+
+    private var hostsReplaced = 0
+
     private var replaced = 0
     private val touched = sortedSetOf<String>()
     private val skippedLengths = sortedSetOf<Int>()
@@ -53,6 +58,9 @@ internal class PatchRsaModulusTask
             }
         }
 
+        require(hostsReplaced > 0) { "patchServerHost: no host check found in ${inputJar.name}" }
+        android.util.Log.i("ClientPreparer", "patchServerHost: allowed $serverHost in $hostsReplaced place(s)")
+
         require(replaced > 0) {
             "patchRsaModulus: no RSA modulus constant found in ${inputJar.name}. " +
                 "The client may keep it in another form this revision; look for a " +
@@ -72,6 +80,11 @@ internal class PatchRsaModulusTask
         fun swap(value: Any?): Any?
         {
             val s = value as? String ?: return value
+            if (s == "127.0.0.1")
+            {
+                hostsReplaced++
+                return serverHost
+            }
             val replacement = when
             {
                 // Digits only and long: a decimal modulus (a hex one of this length with no

@@ -64,12 +64,12 @@ internal object ClientPreparer
      * (see [CustomServer]); the result is cached under its own name, so the stock client and
      * a patched one never get mixed up.
      */
-    fun prepare(context: Context, version: String, modulusHex: String? = null, progress: (String) -> Unit)
+    fun prepare(context: Context, version: String, modulusHex: String? = null, serverHost: String? = null, progress: (String) -> Unit)
     {
         val dir = File(context.filesDir, "game-client").apply { mkdirs() }
         val raw = File(dir, "injected-client-$version.jar")
         val rawSha = File(dir, raw.name + ".sha256")
-        val variant = modulusHex?.let { "-srv" + sha256Hex(it).take(10) } ?: ""
+        val variant = modulusHex?.let { "-srv" + sha256Hex("$it|$serverHost").take(10) } ?: ""
 
         val cachedSha = rawSha.takeIf { it.isFile }?.readText()?.trim()
         val cached = cachedSha?.let { dexFor(dir, version, it, variant) }?.takeIf { it.isFile }
@@ -79,7 +79,7 @@ internal object ClientPreparer
             {
                 ClientPrepStatus.set("Preparing RuneScape", "Checking game client $version", 0f)
                 val sha = fetchRaw(version, raw, rawSha, progress)
-                build(context, dir, version, sha, raw, modulusHex, variant, progress)
+                build(context, dir, version, sha, raw, modulusHex, serverHost, variant, progress)
             }
             finally
             {
@@ -130,7 +130,7 @@ internal object ClientPreparer
 
     private fun build(
         context: Context, dir: File, version: String, sha: String, raw: File,
-        modulusHex: String?, variant: String, progress: (String) -> Unit,
+        modulusHex: String?, serverHost: String?, variant: String, progress: (String) -> Unit,
     ): File
     {
         progress("Preparing game client for Android…")
@@ -144,8 +144,9 @@ internal object ClientPreparer
                 ClientPrepStatus.set("Preparing RuneScape", "Patching the server's login key", 0.34f, "Custom server")
                 // Copied out first: inside apply { } the task's own modulusHex would shadow it.
                 val serverKey: String = modulusHex
+                val host: String = requireNotNull(serverHost) { "Custom server has no host" }
                 File(work, "0-rsa.jar").also { patched ->
-                    PatchRsaModulusTask().apply { inputJar = raw; outputJar = patched; this.modulusHex = serverKey }.run()
+                    PatchRsaModulusTask().apply { inputJar = raw; outputJar = patched; this.modulusHex = serverKey; this.serverHost = host }.run()
                 }
             }
             // Same chain, same order as the old Gradle tasks.
